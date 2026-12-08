@@ -30,6 +30,12 @@ Once installed and enabled, you can import Sketchup files (.skp) by:
 2) Navigate to and select your .skp file
 3) Adjust import settings if needed and click **Import Sketchup Scene**
 
+### Drag & Drop (Blender 4.1+)
+You can also import one or more `.skp` files by dragging them from your file explorer straight into the **3D Viewport** or the **Outliner**.
+- By default an options popup appears so you can adjust the import settings before importing.
+- In **Edit > Preferences > Add-ons > SketchUp Importer** you can disable drag & drop (**Enable Drag & Drop**) or skip the popup and import immediately (**Show Import Options On Drop**).
+- On Blender versions older than 4.1 drag & drop is not available; use **File > Import** instead.
+
 ## Compatibility
 The latest version of the importer is compatible with:
 - Blender 4.x

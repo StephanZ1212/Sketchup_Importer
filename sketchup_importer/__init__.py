@@ -8,12 +8,13 @@ from collections import defaultdict
 import bpy
 from bpy.props import (
     BoolProperty,
+    CollectionProperty,
     EnumProperty,
     FloatProperty,
     IntProperty,
     StringProperty,
 )
-from bpy.types import AddonPreferences, Operator
+from bpy.types import AddonPreferences, Operator, OperatorFileListElement
 from bpy_extras.io_utils import (
     ExportHelper,
     ImportHelper,
@@ -46,14 +47,14 @@ from .SKPutil import *
 bl_info = {
     "name": "SketchUp Importer",
     "author": "Martijn Berger, Sanjay Mehta, Arindam Mondal, Peter Kirkham",
-    "version": (0, 27, 0),
+    "version": (0, 28, 0),
     "blender": (3, 2, 0),
     "description": "Import of native SketchUp (.skp) files",
     "wiki_url": "https://github.com/martijnberger/pyslapi",
     "doc_url": "https://github.com/arindam-m/pyslapi/wiki",
     "tracker_url": "https://github.com/arindam-m/pyslapi/wiki/Bug-Report",
     "category": "Import-Export",
-    "location": "File > Import",
+    "location": "File > Import, or drag & drop a .skp file into the 3D Viewport / Outliner",
 }
 
 DEBUG = False
@@ -73,8 +74,30 @@ class SketchupAddonPreferences(AddonPreferences):
 
     draw_bounds: IntProperty(name="Draw Similar Objects As Bounds When It's Over :", default=1000)
 
+    enable_drag_drop: BoolProperty(
+        name="Enable Drag & Drop",
+        description="Allow importing .skp files by dragging them from the file explorer into Blender "
+        "(requires Blender 4.1 or newer)",
+        default=True,
+    )
+
+    drop_show_options: BoolProperty(
+        name="Show Import Options On Drop",
+        description="Show the import options popup when a .skp file is dropped. "
+        "When disabled, the file is imported immediately with the default options",
+        default=True,
+    )
+
     def draw(self, context):
         layout = self.layout
+        layout.label(text="- Drag & Drop -")
+        row = layout.row()
+        row.use_property_split = True
+        row.prop(self, "enable_drag_drop")
+        row = layout.row()
+        row.use_property_split = True
+        row.active = self.enable_drag_drop
+        row.prop(self, "drop_show_options")
         layout.label(text="- Basic Import Options -")
         row = layout.row()
         row.use_property_split = True
@@ -89,6 +112,17 @@ def skp_log(*args):
     # Log output by pre-pending "SU |"
     if len(args) > 0:
         print("SU | " + " ".join(["%s" % a for a in args]))
+
+
+def get_addon_prefs(context):
+    """Return this add-on's preferences (works for both legacy add-ons and extensions)."""
+    for key in (__package__, __name__.split(".")[0], __name__):
+        if not key:
+            continue
+        addon = context.preferences.addons.get(key)
+        if addon is not None:
+            return addon.preferences
+    return None
 
 
 def create_nested_collection(coll_name):
@@ -987,6 +1021,17 @@ class ImportSKP(Operator, ImportHelper):
         options={"HIDDEN"},
     )
 
+    # Filled by Blender when several files are selected or dropped at once.
+    files: CollectionProperty(
+        type=OperatorFileListElement,
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
+
+    directory: StringProperty(
+        subtype="DIR_PATH",
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
+
     scenes_as_camera: BoolProperty(
         name="Scene(s) As Camera(s)",
         description="Import SketchUp Scenes As Blender Camera.",
@@ -1034,9 +1079,41 @@ class ImportSKP(Operator, ImportHelper):
     #    default='CYCLES'
     # )
 
+    def invoke(self, context, event):
+        # A filepath that is already set means the file was dropped into Blender
+        # (drag & drop) instead of being picked in the file browser.
+        dropped = bool(self.files) or (bool(self.filepath) and os.path.isfile(self.filepath))
+        if not dropped:
+            return super().invoke(context, event)
+
+        prefs = get_addon_prefs(context)
+        if prefs is not None and not prefs.drop_show_options:
+            return self.execute(context)
+        if hasattr(self, "invoke_popup"):  # Blender 4.1+
+            return self.invoke_popup(context)
+        return context.window_manager.invoke_props_dialog(self)
+
+    def _collect_paths(self):
+        paths = []
+        if self.files and self.directory:
+            paths = [os.path.join(self.directory, f.name) for f in self.files]
+        elif self.filepath:
+            paths = [self.filepath]
+        return [p for p in paths if p.lower().endswith(".skp")]
+
     def execute(self, context):
-        keywords = self.as_keywords(ignore=("axis_forward", "axis_up", "filter_glob", "split_mode"))
-        return SceneImporter().set_filename(keywords["filepath"]).load(context, **keywords)
+        paths = self._collect_paths()
+        if not paths:
+            self.report({"ERROR"}, "No .skp file selected")
+            return {"CANCELLED"}
+
+        keywords = self.as_keywords(
+            ignore=("axis_forward", "axis_up", "filter_glob", "split_mode", "files", "directory")
+        )
+        for path in paths:
+            keywords["filepath"] = path
+            SceneImporter().set_filename(path).load(context, **keywords)
+        return {"FINISHED"}
 
     def draw(self, context):
         layout = self.layout
@@ -1088,15 +1165,41 @@ def menu_func_export(self, context):
     self.layout.operator(ExportSKP.bl_idname, text="SketchUp (.skp)")
 
 
+# Drag & drop support (Blender 4.1+ provides bpy.types.FileHandler).
+if hasattr(bpy.types, "FileHandler"):
+
+    class IO_FH_skp(bpy.types.FileHandler):
+        bl_idname = "IO_FH_skp"
+        bl_label = "SketchUp"
+        bl_import_operator = "import_scene.skp"
+        bl_file_extensions = ".skp"
+
+        @classmethod
+        def poll_drop(cls, context):
+            prefs = get_addon_prefs(context)
+            if prefs is not None and not prefs.enable_drag_drop:
+                return False
+            area = context.area
+            return area is not None and area.type in {"VIEW_3D", "OUTLINER"}
+
+    _FILE_HANDLERS = (IO_FH_skp,)
+else:
+    _FILE_HANDLERS = ()
+
+
 def register():
     bpy.utils.register_class(SketchupAddonPreferences)
     bpy.utils.register_class(ImportSKP)
+    for cls in _FILE_HANDLERS:
+        bpy.utils.register_class(cls)
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
     bpy.utils.register_class(ExportSKP)
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
 
 def unregister():
+    for cls in reversed(_FILE_HANDLERS):
+        bpy.utils.unregister_class(cls)
     bpy.utils.unregister_class(ImportSKP)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
     bpy.utils.unregister_class(ExportSKP)
